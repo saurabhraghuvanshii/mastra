@@ -4710,49 +4710,54 @@ export class AgentThreadStreamRuntime {
       let closed = false;
       let waiter: (() => void) | undefined;
       readers.add(reader);
-      return new ReadableStream({
-        async pull(controller) {
-          start();
-          while (!closed) {
-            if (pendingStart !== undefined) {
-              controller.enqueue(pendingStart);
-              pendingStart = undefined;
-              return;
+      return new ReadableStream(
+        {
+          async pull(controller) {
+            start();
+            while (!closed) {
+              if (pendingStart !== undefined) {
+                controller.enqueue(pendingStart);
+                pendingStart = undefined;
+                return;
+              }
+              if (reader.index < dropped) reader.index = dropped;
+              if (reader.index - dropped < parts.length) {
+                controller.enqueue(parts[reader.index++ - dropped]);
+                return;
+              }
+              if (error) {
+                controller.error(error);
+                return;
+              }
+              if (done) {
+                readers.delete(reader);
+                controller.close();
+                return;
+              }
+              await new Promise<void>(resolve => {
+                waiter = resolve;
+                waiters.add(resolve);
+              });
+              if (waiter) {
+                waiters.delete(waiter);
+                waiter = undefined;
+              }
             }
-            if (reader.index < dropped) reader.index = dropped;
-            if (reader.index - dropped < parts.length) {
-              controller.enqueue(parts[reader.index++ - dropped]);
-              return;
-            }
-            if (error) {
-              controller.error(error);
-              return;
-            }
-            if (done) {
-              readers.delete(reader);
-              controller.close();
-              return;
-            }
-            await new Promise<void>(resolve => {
-              waiter = resolve;
-              waiters.add(resolve);
-            });
+          },
+          cancel() {
+            closed = true;
+            readers.delete(reader);
             if (waiter) {
               waiters.delete(waiter);
+              waiter();
               waiter = undefined;
             }
-          }
+          },
+          // No read-ahead: a subscription creates its reader before it reads, to hold its place in the buffer, and
+          // that must not start the broadcast.
         },
-        cancel() {
-          closed = true;
-          readers.delete(reader);
-          if (waiter) {
-            waiters.delete(waiter);
-            waiter();
-            waiter = undefined;
-          }
-        },
-      });
+        { highWaterMark: 0 },
+      );
     };
 
     return {
@@ -9080,9 +9085,27 @@ export class AgentThreadStreamRuntime {
       wake();
     };
 
+    // Readers of local runs, created when the run is queued rather than when the stream reaches it: a step saved
+    // in between is trimmed from the run's buffer once no reader holds it, and history read earlier lacks it.
+    const retainedStreams = new Map<string, ReadableStream<unknown>>();
+    const retainStream = (record: AgentThreadRunRecord<any>) => {
+      if (!record.createSubscriberStream || retainedStreams.has(record.streamId)) return;
+      retainedStreams.set(record.streamId, record.createSubscriberStream());
+    };
+    const releaseStream = (streamId: string) => {
+      const stream = retainedStreams.get(streamId);
+      if (!stream) return;
+      retainedStreams.delete(streamId);
+      void stream.cancel().catch(() => {});
+    };
+    const releaseStreams = () => {
+      for (const streamId of [...retainedStreams.keys()]) releaseStream(streamId);
+    };
+
     const enqueueRun = (record: AgentThreadRunRecord<any>) => {
       if (done || seenStreamIds.has(record.streamId)) return;
       seenStreamIds.add(record.streamId);
+      retainStream(record);
       pendingRuns.push(record);
       wake();
     };
@@ -9399,6 +9422,7 @@ export class AgentThreadStreamRuntime {
       for (let index = pendingRuns.length - 1; index >= 0; index--) {
         if (pendingRuns[index]?.streamId === streamId) pendingRuns.splice(index, 1);
       }
+      releaseStream(streamId);
       discardDeferredRun(streamId);
       const remoteRun = remoteRuns.get(streamId);
       if (remoteRun) {
@@ -9944,6 +9968,13 @@ export class AgentThreadStreamRuntime {
       throw error;
     }
 
+    // Hold the place of the local run in progress before anything is loaded: what it saves from here on stays
+    // buffered for this subscription, and what it saved before is in the history read below.
+    const earlyRunId = activeRunId();
+    const earlyRecord =
+      earlyRunId && !state.abortedRunIds.has(earlyRunId) ? state.threadRunsById.get(earlyRunId) : undefined;
+    if (earlyRecord) retainStream(earlyRecord);
+
     // Subscribe first, then load: parts published while history loads are held
     // by the subscription and filtered against it, so nothing falls in the gap.
     let historyChunk: ThreadHistoryChunk | undefined;
@@ -10036,6 +10067,7 @@ export class AgentThreadStreamRuntime {
         historyFilter = createThreadHistoryFilter(history.messages);
         for (const message of history.messages) settledSignalIds.add(message.id);
       } catch (error) {
+        releaseStreams();
         control.references--;
         control.observers--;
         this.#releaseUnusedThreadControlSubscription(state, key);
@@ -10088,6 +10120,8 @@ export class AgentThreadStreamRuntime {
       localStreamIds.add(currentRecord.streamId);
       enqueueRun(currentRecord);
     }
+    // The run held above ended or was replaced while loading and was not queued by its events.
+    if (earlyRecord && !seenStreamIds.has(earlyRecord.streamId)) releaseStream(earlyRecord.streamId);
 
     const unsubscribe = () => {
       if (done) return;
@@ -10107,6 +10141,7 @@ export class AgentThreadStreamRuntime {
       }
       this.#releaseUnusedThreadControlSubscription(state, key);
       void resolvedPubSub.unsubscribe(topic, onEvent).catch(() => {});
+      releaseStreams();
       // Cancel current reader so the generator's inner loop breaks.
       if (currentReader) {
         try {
@@ -10177,6 +10212,7 @@ export class AgentThreadStreamRuntime {
             const displaced = state.displacedRecords.get(run);
             if (isSuperseded(run.runId, run.generation) || displaced) {
               abortedPendingStreamIds.delete(run.streamId);
+              releaseStream(run.streamId);
               if (displaced === 'aborted' && !isSuperseded(run.runId, run.generation)) {
                 yield { type: 'abort', runId: run.runId } as any;
               }
@@ -10189,7 +10225,9 @@ export class AgentThreadStreamRuntime {
             // Local registered runs expose createSubscriberStream, while remote runs are
             // already per-subscription streams. Do not silently skip locked streams here:
             // a locked fallback stream means a caller is sharing a non-multicast stream.
-            const subscriberStream = run.createSubscriberStream?.() ?? run.output.fullStream;
+            const retained = retainedStreams.get(run.streamId);
+            retainedStreams.delete(run.streamId);
+            const subscriberStream = retained ?? run.createSubscriberStream?.() ?? run.output.fullStream;
             const reader = subscriberStream.getReader();
             currentReader = reader as ReadableStreamDefaultReader<any>;
             activeReaderRunId = run.runId;
