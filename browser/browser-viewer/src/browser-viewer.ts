@@ -23,7 +23,7 @@ import type {
   KeyboardEventParams,
 } from '@mastra/core/browser';
 import type { Tool } from '@mastra/core/tools';
-import type { Page } from 'playwright-core';
+import type { BrowserContext, Page } from 'playwright-core';
 import { BrowserViewerThreadManager } from './thread-manager';
 import type { BrowserViewerConfig, CLIProvider } from './types';
 
@@ -291,14 +291,14 @@ export class BrowserViewer extends MastraBrowser {
   }
 
   protected override getBrowserStateForThread(threadId?: string): BrowserState | null {
-    const context = this.threadManager.getContextForThread(threadId ?? this.getCurrentThread());
-    if (!context) {
+    const found = this.threadManager.getPagesForThread(threadId ?? this.getCurrentThread());
+    if (!found) {
       return null;
     }
 
-    const pages = context.pages();
-    // Active page is the last one (most recently opened), consistent with resolveActivePage
-    const activeIndex = pages.length > 0 ? pages.length - 1 : 0;
+    // Includes pages the CLI opened; the active one is the page the CLI is driving (see resolveActivePage)
+    const { pages, activePage } = found;
+    const activeIndex = activePage ? Math.max(pages.indexOf(activePage), 0) : 0;
     const tabs: BrowserTabState[] = pages.map((page, index) => ({
       url: page.url(),
       title: '', // Would need async call to get title
@@ -372,11 +372,13 @@ export class BrowserViewer extends MastraBrowser {
       everyNthFrame: options?.everyNthFrame ?? 1,
     });
 
-    // Set up tab change detection - reconnect screencast when tabs change
-    const context = this.threadManager.getContextForThread(threadId);
-    if (context) {
+    // Set up tab change detection - reconnect screencast when tabs change.
+    // Watch every context in the browser, since the CLI opens its pages outside the viewer's own context.
+    const browser = this.threadManager.getBrowserForThread(threadId);
+    if (browser) {
       // Track all listeners for cleanup
       const pageListeners = new Map<Page, (frame: { url: () => string; parentFrame: () => unknown }) => void>();
+      const watchedContexts = new Set<BrowserContext>();
 
       // New tab opened - reconnect screencast
       const onNewPage = () => {
@@ -398,7 +400,7 @@ export class BrowserViewer extends MastraBrowser {
           // Clean up this page's listener
           pageListeners.delete(page);
           setTimeout(() => {
-            if (stream.isActive() && context.pages().length > 0) {
+            if (stream.isActive() && this.threadManager.getPagesForThread(threadId)?.activePage) {
               stream.reconnect().catch(() => {});
             }
           }, 100);
@@ -414,19 +416,31 @@ export class BrowserViewer extends MastraBrowser {
         pageListeners.set(page, onFrameNavigated);
       };
 
-      // Set up listeners
-      context.on('page', onNewPage);
-      context.on('page', onPageCreated);
+      const watchContext = (context: BrowserContext) => {
+        if (watchedContexts.has(context)) return;
+        watchedContexts.add(context);
+        context.on('page', onNewPage);
+        context.on('page', onPageCreated);
+        // Set up for existing pages
+        for (const page of context.pages()) {
+          setupPageListeners(page);
+        }
+      };
 
-      // Set up for existing pages
-      for (const page of context.pages()) {
-        setupPageListeners(page);
+      // Set up listeners, including for contexts created later (e.g. by the CLI)
+      for (const context of browser.contexts()) {
+        watchContext(context);
       }
+      browser.on('context', watchContext);
 
       // Clean up all listeners on stream stop
       stream.once('stop', () => {
-        context.off('page', onNewPage);
-        context.off('page', onPageCreated);
+        browser.off('context', watchContext);
+        for (const context of watchedContexts) {
+          context.off('page', onNewPage);
+          context.off('page', onPageCreated);
+        }
+        watchedContexts.clear();
         // Remove framenavigated listeners from all pages
         for (const [page, listener] of pageListeners) {
           page.off('framenavigated', listener);

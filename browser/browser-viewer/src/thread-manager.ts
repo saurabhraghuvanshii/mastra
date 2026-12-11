@@ -27,6 +27,11 @@ interface BrowserViewerSession extends ThreadSession {
   browser: Browser;
   /** Browser context */
   context: BrowserContext;
+  /**
+   * Blank page the viewer opens at launch so there is always something to stream.
+   * Pages opened by the CLI take priority over it. Null for external CDP connections.
+   */
+  viewerPage: Page | null;
   /** CDP session for the active page */
   cdpSession: CDPSession | null;
   /** CDP WebSocket URL (null if discovery failed) */
@@ -64,7 +69,7 @@ export class BrowserViewerThreadManager extends ThreadManager<Browser> {
   private sharedSession: BrowserViewerSession | null = null;
 
   /** Cached CDP sessions for input injection, keyed by threadId */
-  private inputCdpSessions = new Map<string, { session: CDPSession; pageUrl: string }>();
+  private inputCdpSessions = new Map<string, { session: CDPSession; page: Page; pageUrl: string }>();
 
   constructor(config: BrowserViewerThreadManagerConfig) {
     super(config);
@@ -183,6 +188,7 @@ export class BrowserViewerThreadManager extends ThreadManager<Browser> {
     browserServer: BrowserServer;
     browser: Browser;
     context: BrowserContext;
+    viewerPage: Page;
     cdpSession: CDPSession | null;
     cdpUrl: string | null;
   }> {
@@ -210,8 +216,9 @@ export class BrowserViewerThreadManager extends ThreadManager<Browser> {
       // Discover the actual CDP WebSocket URL from Chrome's DevToolsActivePort file
       const cdpUrl = this.discoverCdpUrl(browserServer);
 
-      // Connect to the browser via Playwright for screencast/session management
-      browser = await chromium.connect(browserServer.wsEndpoint());
+      // Connect over raw CDP when possible. A Playwright-protocol connection only sees
+      // contexts it created itself, so it would miss the pages the CLI opens through the CDP URL.
+      browser = cdpUrl ? await chromium.connectOverCDP(cdpUrl) : await chromium.connect(browserServer.wsEndpoint());
 
       // Create context and initial page
       const context = await browser.newContext({
@@ -221,11 +228,10 @@ export class BrowserViewerThreadManager extends ThreadManager<Browser> {
           this.browserConfig.viewport === 'window' ? null : (this.browserConfig.viewport ?? DEFAULT_BROWSER_VIEWPORT),
       });
 
-      await context.newPage();
+      const viewerPage = await context.newPage();
 
       // Set up CDP session for active page (used for screencast/input injection)
-      const pages = context.pages();
-      const cdpSession = pages[0] ? await context.newCDPSession(pages[0]) : null;
+      const cdpSession = await context.newCDPSession(viewerPage);
 
       // Set up disconnection handlers - multiple events can indicate browser closure:
       // - browserServer.on('close'): fires when Chrome process exits
@@ -279,7 +285,7 @@ export class BrowserViewerThreadManager extends ThreadManager<Browser> {
         this.logger?.debug?.('Failed to set up browser-level CDP target watching');
       }
 
-      return { browserServer, browser, context, cdpSession, cdpUrl };
+      return { browserServer, browser, context, viewerPage, cdpSession, cdpUrl };
     } catch (error) {
       // Clean up partially initialized resources
       this.logger?.warn?.(`Failed to launch browser for thread ${threadId}: ${error}`);
@@ -308,16 +314,45 @@ export class BrowserViewerThreadManager extends ThreadManager<Browser> {
       return null;
     }
 
-    return this.resolveActivePage(session.context);
+    return this.resolveActivePage(session);
   }
 
   /**
-   * Resolve the active page from a browser context.
-   * Uses last page (most recently opened) with fallback to first page.
+   * Get every open page for a thread and which one is active.
+   * Includes pages the CLI opened in any context of the browser, not only the viewer's own context.
    */
-  private resolveActivePage(context: BrowserContext): Page | null {
-    const pages = context.pages();
-    return pages[pages.length - 1] ?? pages[0] ?? null;
+  getPagesForThread(threadId?: string): { pages: Page[]; activePage: Page | null } | null {
+    const effectiveThreadId = threadId ?? DEFAULT_THREAD_ID;
+    const session = this.getViewerSession(effectiveThreadId);
+
+    if (!session?.context) {
+      return null;
+    }
+
+    return { pages: this.listPages(session), activePage: this.resolveActivePage(session) };
+  }
+
+  /**
+   * List the pages in every context of the session's browser.
+   */
+  private listPages(session: BrowserViewerSession): Page[] {
+    const contexts = session.browser.contexts();
+    // The viewer's own context is always one of the browser's contexts, but guard against
+    // a browser that has already dropped it.
+    const allContexts = contexts.includes(session.context) ? contexts : [...contexts, session.context];
+    return allContexts.flatMap(context => context.pages());
+  }
+
+  /**
+   * Resolve the active page for a session.
+   * Prefers the most recently opened page that isn't the viewer's own blank page,
+   * so the viewer follows the page the CLI is driving.
+   * Falls back to the viewer's page when the CLI has none open.
+   */
+  private resolveActivePage(session: BrowserViewerSession): Page | null {
+    const pages = this.listPages(session);
+    const cliPages = pages.filter(page => page !== session.viewerPage);
+    return cliPages[cliPages.length - 1] ?? pages[pages.length - 1] ?? null;
   }
 
   /**
@@ -340,7 +375,7 @@ export class BrowserViewerThreadManager extends ThreadManager<Browser> {
       return null;
     }
 
-    const activePage = this.resolveActivePage(session.context);
+    const activePage = this.resolveActivePage(session);
 
     if (!activePage) {
       return null;
@@ -349,16 +384,16 @@ export class BrowserViewerThreadManager extends ThreadManager<Browser> {
     // Check if we have a cached CDP session for the current active page
     const cached = this.inputCdpSessions.get(effectiveThreadId);
     const currentUrl = activePage.url();
-    if (cached && cached.pageUrl === currentUrl) {
+    if (cached && cached.page === activePage && cached.pageUrl === currentUrl) {
       // Reuse cached session if same page
       return cached.session;
     }
 
-    // Create a new CDP session for the active page
+    // Create a new CDP session for the active page (in whichever context owns it)
     try {
-      const cdpSession = await session.context.newCDPSession(activePage);
+      const cdpSession = await activePage.context().newCDPSession(activePage);
       // Cache it for future input events
-      this.inputCdpSessions.set(effectiveThreadId, { session: cdpSession, pageUrl: currentUrl });
+      this.inputCdpSessions.set(effectiveThreadId, { session: cdpSession, page: activePage, pageUrl: currentUrl });
       return cdpSession;
     } catch {
       // Page may have been closed between getting pages and creating session
@@ -378,6 +413,14 @@ export class BrowserViewerThreadManager extends ThreadManager<Browser> {
   }
 
   /**
+   * Get the browser for a thread without launching one.
+   */
+  getBrowserForThread(threadId?: string): Browser | null {
+    const effectiveThreadId = threadId ?? DEFAULT_THREAD_ID;
+    return this.getViewerSession(effectiveThreadId)?.browser ?? null;
+  }
+
+  /**
    * Create a fresh CDP session for the active page (not cached).
    * Used by screencast which needs fresh sessions on tab switches.
    */
@@ -389,13 +432,13 @@ export class BrowserViewerThreadManager extends ThreadManager<Browser> {
       return null;
     }
 
-    const activePage = this.resolveActivePage(session.context);
+    const activePage = this.resolveActivePage(session);
     if (!activePage) {
       return null;
     }
 
     try {
-      return await session.context.newCDPSession(activePage);
+      return await activePage.context().newCDPSession(activePage);
     } catch {
       return null;
     }
@@ -406,7 +449,7 @@ export class BrowserViewerThreadManager extends ThreadManager<Browser> {
    */
   protected async createSession(threadId: string): Promise<BrowserViewerSession> {
     const savedState = this.getSavedBrowserState(threadId);
-    const { browserServer, browser, context, cdpSession, cdpUrl } = await this.launchBrowser(threadId);
+    const { browserServer, browser, context, viewerPage, cdpSession, cdpUrl } = await this.launchBrowser(threadId);
 
     const session: BrowserViewerSession = {
       threadId,
@@ -415,6 +458,7 @@ export class BrowserViewerThreadManager extends ThreadManager<Browser> {
       browserServer,
       browser,
       context,
+      viewerPage,
       cdpSession,
       cdpUrl,
     };
@@ -502,7 +546,8 @@ export class BrowserViewerThreadManager extends ThreadManager<Browser> {
       return; // Already created
     }
 
-    const { browserServer, browser, context, cdpSession, cdpUrl } = await this.launchBrowser(DEFAULT_THREAD_ID);
+    const { browserServer, browser, context, viewerPage, cdpSession, cdpUrl } =
+      await this.launchBrowser(DEFAULT_THREAD_ID);
 
     const session: BrowserViewerSession = {
       threadId: DEFAULT_THREAD_ID,
@@ -510,6 +555,7 @@ export class BrowserViewerThreadManager extends ThreadManager<Browser> {
       browserServer,
       browser,
       context,
+      viewerPage,
       cdpSession,
       cdpUrl,
     };
@@ -612,6 +658,7 @@ export class BrowserViewerThreadManager extends ThreadManager<Browser> {
         browserServer: null, // We don't own the server for external CDP connections
         browser,
         context,
+        viewerPage: null,
         cdpSession,
         cdpUrl,
       };
