@@ -1411,6 +1411,24 @@ export type WorkflowConfig<
 export type InferSchemaOutput<T> = T extends PublicSchema<any> ? InferPublicSchema<T> : unknown;
 
 /**
+ * Infers the input type a caller passes to a schema, before parsing applies
+ * `.default()`, `.transform()`, or coercion. Workflows validate run input with
+ * the input schema, so `run.start` and schedules accept this type while steps
+ * receive `InferSchemaOutput`. Falls back to the output type for schemas that
+ * declare only one type (JSON Schema, AI SDK schemas).
+ */
+export type InferSchemaInput<T> =
+  T extends PublicSchema<any>
+    ? T extends { _input: infer Input }
+      ? Input
+      : T extends { '~standard': { types?: infer Types } }
+        ? NonNullable<Types> extends { input: infer I }
+          ? I
+          : InferPublicSchema<T>
+        : InferPublicSchema<T>
+    : unknown;
+
+/**
  * Infers the request context type for workflows and steps.
  *
  * Workflows validate request context without decoding it, so step code sees the raw input values.
@@ -1463,7 +1481,7 @@ export type CreateWorkflowParams<
   options?: WorkflowOptions<TStorageVersion>;
   type?: WorkflowType;
   schedule?: WorkflowScheduleInput<
-    NoInfer<InferSchemaOutput<TInputSchema>>,
+    NoInfer<InferSchemaInput<TInputSchema>>,
     NoInfer<InferSchemaOutput<TStateSchema>>,
     NoInfer<InferWorkflowRequestContext<TRequestContextSchema>>
   >;
