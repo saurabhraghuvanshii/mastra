@@ -1009,3 +1009,85 @@ describe('declarative builder input chaining', () => {
       .then(createStep(agent));
   });
 });
+
+describe('run input typing (#32854)', () => {
+  const inputSchema = z.object({ q: z.string(), limit: z.number().default(5) });
+  const transformSchema = z.object({ count: z.string().transform(Number) });
+
+  const step = createStep({
+    id: 'step',
+    inputSchema,
+    outputSchema: z.object({}),
+    execute: async ({ inputData }) => {
+      expectTypeOf(inputData.limit).toEqualTypeOf<number>();
+      return {};
+    },
+  });
+
+  const transformStep = createStep({
+    id: 'transform-step',
+    inputSchema: z.object({ count: z.number() }),
+    outputSchema: z.object({}),
+    execute: async () => ({}),
+  });
+
+  it('lets run input omit fields with a .default()', async () => {
+    const workflow = createWorkflow({ id: 'wf', inputSchema, outputSchema: z.object({}) })
+      .then(step)
+      .commit();
+    const run = await workflow.createRun();
+
+    expectTypeOf<NonNullable<Parameters<typeof run.start>[0]['inputData']>>().toEqualTypeOf<
+      z.input<typeof inputSchema>
+    >();
+    void run.start({ inputData: { q: 'x' } });
+    void run.startAsync({ inputData: { q: 'x' } });
+    void run.stream({ inputData: { q: 'x' } });
+  });
+
+  it('lets evented run input omit fields with a .default()', async () => {
+    const eventedStep = createEventedStep({
+      id: 'step',
+      inputSchema,
+      outputSchema: z.object({}),
+      execute: async () => ({}),
+    });
+    const workflow = createEventedWorkflow({ id: 'wf', inputSchema, outputSchema: z.object({}) })
+      .then(eventedStep)
+      .commit();
+    const run = await workflow.createRun();
+
+    void run.start({ inputData: { q: 'x' } });
+    void run.startAsync({ inputData: { q: 'x' } });
+    void run.stream({ inputData: { q: 'x' } });
+  });
+
+  it('types run input with the input of a .transform() and chains its output', async () => {
+    const workflow = createWorkflow({ id: 'wf', inputSchema: transformSchema, outputSchema: z.object({}) })
+      .then(transformStep)
+      .commit();
+    const run = await workflow.createRun();
+
+    void run.start({ inputData: { count: '2' } });
+    // @ts-expect-error - run input is the raw schema input, not the transformed output
+    void run.start({ inputData: { count: 2 } });
+  });
+
+  it('still rejects run input missing a required field', async () => {
+    const workflow = createWorkflow({ id: 'wf', inputSchema, outputSchema: z.object({}) })
+      .then(step)
+      .commit();
+    const run = await workflow.createRun();
+
+    // @ts-expect-error - q is required
+    void run.start({ inputData: { limit: 1 } });
+  });
+
+  it('works with zod v3 schemas', async () => {
+    const v3Schema = z3.object({ q: z3.string(), limit: z3.number().default(5) });
+    const workflow = createWorkflow({ id: 'wf', inputSchema: v3Schema, outputSchema: z3.object({}) }).commit();
+    const run = await workflow.createRun();
+
+    void run.start({ inputData: { q: 'x' } });
+  });
+});

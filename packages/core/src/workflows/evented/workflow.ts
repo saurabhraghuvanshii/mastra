@@ -88,6 +88,7 @@ import type {
   DefaultEngineType,
   StepMetadata,
   CreateWorkflowParams,
+  InferSchemaInput,
   InferSchemaOutput,
   NestedWorkflowParent,
   InferWorkflowRequestContext,
@@ -1784,7 +1785,7 @@ export function createWorkflow<
     TSteps,
     TWorkflowId,
     InferSchemaOutput<TStateSchema>,
-    InferPublicSchema<TInputSchema>,
+    InferSchemaInput<TInputSchema>,
     InferPublicSchema<TOutputSchema>,
     InferPublicSchema<TInputSchema>,
     TStorageVersion

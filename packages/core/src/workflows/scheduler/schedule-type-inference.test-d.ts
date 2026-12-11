@@ -72,6 +72,32 @@ describe('WorkflowScheduleConfig type inference', () => {
     });
   });
 
+  describe('inputData uses the input face of inputSchema (#32854)', () => {
+    it('lets inputData omit fields with a .default()', () => {
+      createWorkflow({
+        id: 'wf',
+        inputSchema: z.object({ q: z.string(), limit: z.number().default(5) }),
+        outputSchema: z.object({ ok: z.boolean() }),
+        schedule: {
+          cron: '0 9 * * *',
+          inputData: { q: 'x' },
+        },
+      });
+    });
+
+    it('types inputData with the input of a .transform()', () => {
+      createWorkflow({
+        id: 'wf',
+        inputSchema: z.object({ count: z.string().transform(Number) }),
+        outputSchema: z.object({ ok: z.boolean() }),
+        schedule: {
+          cron: '0 9 * * *',
+          inputData: { count: '2' },
+        },
+      });
+    });
+  });
+
   describe('initialState inference from stateSchema', () => {
     it('accepts a schedule with matching initialState', () => {
       createWorkflow({
