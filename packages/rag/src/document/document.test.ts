@@ -3371,6 +3371,53 @@ Book flights through the travel portal.`;
       expect(expenses?.metadata).not.toHaveProperty('h2');
     });
 
+    describe('section ending with a line that starts with "#" (#33406)', () => {
+      const chunkGuide = (lastLine: string, stripHeaders: boolean) =>
+        MDocument.fromMarkdown(`# Guide\nIntro text.\n${lastLine}\n## Setup\nRun it.`).chunk({
+          strategy: 'markdown',
+          headers: [
+            ['#', 'h1'],
+            ['##', 'h2'],
+          ],
+          stripHeaders,
+        });
+
+      describe.each([true, false])('stripHeaders=%s', stripHeaders => {
+        it.each(['A closing line.', '#### Note', '#1 rule', '#hashtag'])(
+          'keeps the parent section separate when it ends with %j',
+          async lastLine => {
+            const chunks = await chunkGuide(lastLine, stripHeaders);
+
+            expect(chunks).toHaveLength(2);
+            expect(chunks[0]?.text).toContain('Intro text.');
+            expect(chunks[0]?.text).toContain(lastLine);
+            expect(chunks[0]?.text).not.toContain('Run it.');
+            expect(chunks[0]?.metadata).toEqual({ h1: 'Guide' });
+            expect(chunks[1]?.text).toContain('Run it.');
+            expect(chunks[1]?.text).not.toContain('Intro text.');
+            expect(chunks[1]?.metadata).toEqual({ h1: 'Guide', h2: 'Setup' });
+          },
+        );
+      });
+
+      it('still merges a heading-only parent into its first subsection', async () => {
+        const chunks = await MDocument.fromMarkdown(`# Guide\n## Setup\nRun it.`).chunk({
+          strategy: 'markdown',
+          headers: [
+            ['#', 'h1'],
+            ['##', 'h2'],
+          ],
+          stripHeaders: false,
+        });
+
+        expect(chunks).toHaveLength(1);
+        expect(chunks[0]?.text).toContain('# Guide');
+        expect(chunks[0]?.text).toContain('## Setup');
+        expect(chunks[0]?.text).toContain('Run it.');
+        expect(chunks[0]?.metadata).toEqual({ h1: 'Guide', h2: 'Setup' });
+      });
+    });
+
     it('should split on headers and preserve metadata', async () => {
       const text = `# Main Title
 

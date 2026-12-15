@@ -54,7 +54,10 @@ export class MarkdownHeaderTransformer {
 
     for (const line of lines) {
       const lastLine = aggregatedChunks[aggregatedChunks.length - 1]?.content?.split('\n')?.slice(-1)[0]?.trim();
-      const lastChunkIsHeader = lastLine ? this.headersToSplitOn.some(([sep]) => lastLine.startsWith(sep)) : false;
+      // Match splitText's heading rule: the separator must be followed by a space or end the line.
+      const lastChunkIsHeader = lastLine
+        ? this.headersToSplitOn.some(([sep]) => lastLine === sep || lastLine.startsWith(sep + ' '))
+        : false;
       if (
         aggregatedChunks.length > 0 &&
         JSON.stringify(aggregatedChunks?.[aggregatedChunks.length - 1]!.metadata) === JSON.stringify(line.metadata)
